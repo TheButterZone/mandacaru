@@ -6,6 +6,7 @@ import com.github.jvsena42.mandacaru.data.PreferenceKeys
 import com.github.jvsena42.mandacaru.R
 import com.github.jvsena42.mandacaru.data.PreferencesDataSource
 import com.github.jvsena42.mandacaru.domain.model.WalletDescriptorStatus
+import com.github.jvsena42.mandacaru.data.update.UpdateDownloadRegistry
 import com.github.jvsena42.mandacaru.domain.scan.DescriptorQrScanner
 import com.github.jvsena42.mandacaru.domain.scan.DescriptorScanState
 import com.github.jvsena42.mandacaru.fakes.FakeAppUpdateRepository
@@ -69,6 +70,7 @@ class SettingsViewModelTest {
             geoIpDatabaseRepository = FakeGeoIpDatabaseRepository(),
             descriptorScanner = descriptorScanner,
             walletDescriptorRepository = walletDescriptorRepository,
+            updateRegistry = mock(UpdateDownloadRegistry::class.java),
             context = mock(Context::class.java),
             dispatchers = CoroutineDispatchers(io = dispatcher, default = dispatcher),
         )

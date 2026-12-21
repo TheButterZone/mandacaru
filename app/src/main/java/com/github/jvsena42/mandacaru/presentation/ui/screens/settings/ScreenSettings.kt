@@ -66,6 +66,8 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ProgressIndicatorDefaults
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -102,6 +104,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import com.florestad.Network
 import com.github.jvsena42.mandacaru.BuildConfig
 import com.github.jvsena42.mandacaru.R
@@ -109,6 +112,7 @@ import com.github.jvsena42.mandacaru.domain.floresta.WalletBirthday
 import com.github.jvsena42.mandacaru.domain.model.Constants
 import com.github.jvsena42.mandacaru.domain.model.UpdateStatus
 import com.github.jvsena42.mandacaru.domain.settings.TorMode
+import com.github.jvsena42.mandacaru.domain.update.UpdateState
 import com.github.jvsena42.mandacaru.presentation.ui.components.ExpandableHeader
 import com.github.jvsena42.mandacaru.presentation.ui.screens.settings.tor.TorSettingsAction
 import com.github.jvsena42.mandacaru.presentation.ui.screens.settings.tor.TorSettingsSection
@@ -118,6 +122,8 @@ import com.github.jvsena42.mandacaru.presentation.ui.theme.MandacaruTheme
 import com.github.jvsena42.mandacaru.presentation.utils.rememberAdaptiveLayout
 import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
+import java.io.File
+import java.io.IOException
 import java.time.Year
 
 @Composable
@@ -168,11 +174,31 @@ fun ScreenSettings(
                 }
                 is SettingsEvents.OpenReleasePage -> uriHandler.openUri(event.url)
                 is SettingsEvents.OpenDeveloperLogs -> currentOnOpenLogs()
+                is SettingsEvents.OpenInstallPrompt -> {
+                    val file = File(event.uri.path ?: return@collect)
+
+                    val contentUri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        file
+                    )
+
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(
+                            contentUri,
+                            "application/vnd.android.package-archive"
+                        )
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+
+                    context.startActivity(intent)
+                }
             }
         }
     }
 }
-
+    
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ScreenSettings(
@@ -973,6 +999,7 @@ private fun ScreenSettings(
 
                             UpdateRow(
                                 updateStatus = uiState.updateStatus,
+                                updateUiState = uiState.updateUiState,
                                 onAction = onAction,
                             )
                         }
@@ -1205,6 +1232,7 @@ private fun BirthdayRestartConfirmDialog(
 @Composable
 private fun UpdateRow(
     updateStatus: UpdateStatus,
+    updateUiState: UpdateState,
     onAction: (SettingsAction) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -1224,25 +1252,73 @@ private fun UpdateRow(
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.primary,
                 )
+            
                 Spacer(modifier = Modifier.height(4.dp))
+            
                 Text(
-                    text = stringResource(R.string.latest_version, updateStatus.latestVersion),
+                    text = stringResource(
+                        R.string.latest_version,
+                        updateStatus.latestVersion
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            
                 Spacer(modifier = Modifier.height(12.dp))
-                Button(
-                    onClick = { onAction(SettingsAction.OnClickGetUpdate) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Outlined.OpenInNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.size(8.dp))
-                    Text(stringResource(R.string.get_update))
+            
+                when (updateUiState) {
+            
+                    UpdateState.Available -> {
+                        Button(
+                            onClick = {
+                                onAction(SettingsAction.OnClickGetUpdate)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Outlined.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Text(stringResource(R.string.get_update))
+                        }
+                    }
+            
+                    is UpdateState.Downloading -> {
+
+                        val animatedProgress by animateFloatAsState(
+                            targetValue = updateUiState.progress / 100f,
+                            animationSpec = ProgressIndicatorDefaults.ProgressAnimationSpec
+                        )
+
+                        LinearProgressIndicator(
+                            progress = { animatedProgress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Text(
+                            text = "Downloading update… ${updateUiState.progress}%",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+            
+                    is UpdateState.ReadyToInstall -> {
+                        Button(
+                            onClick = {
+                                onAction(SettingsAction.OnInstallUpdate(updateUiState.uri))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("Install update")
+                        }
+                    }
+
+                    UpdateState.Idle -> Unit
                 }
             }
 

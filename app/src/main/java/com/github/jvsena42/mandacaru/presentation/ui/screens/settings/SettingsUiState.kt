@@ -7,6 +7,7 @@ import com.github.jvsena42.mandacaru.domain.geoip.PEER_FLAGS_ENABLED_BY_DEFAULT
 import com.github.jvsena42.mandacaru.domain.model.UpdateStatus
 import com.github.jvsena42.mandacaru.domain.settings.ADVANCED_FEATURES_ENABLED_BY_DEFAULT
 import com.github.jvsena42.mandacaru.domain.wallet.DescriptorUtils
+import com.github.jvsena42.mandacaru.domain.update.UpdateState
 
 data class PendingDescriptor(
     val descriptor: String,
@@ -45,6 +46,8 @@ data class SettingsUiState(
     val isBirthdayPickerOpen: Boolean = false,
     val pendingBirthdayYear: Int? = null,
     val updateStatus: UpdateStatus = UpdateStatus(),
+    val updateUiState: UpdateState = UpdateState.Available,
+    val isUpdateDownloading: Boolean = false,
     val isRescanning: Boolean = false,
     val rescanBlocksProcessed: Int? = null,
     val rescanBlocksTotal: Int? = null,

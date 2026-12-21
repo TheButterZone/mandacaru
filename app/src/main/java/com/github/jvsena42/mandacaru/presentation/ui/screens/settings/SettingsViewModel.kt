@@ -1,11 +1,15 @@
 package com.github.jvsena42.mandacaru.presentation.ui.screens.settings
 
 import android.annotation.SuppressLint
+import android.app.DownloadManager
 import android.content.Context
+import android.net.Uri
+import android.os.Environment
 import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.florestad.Network as FlorestaNetwork
 import com.github.jvsena42.mandacaru.R
 import com.github.jvsena42.mandacaru.common.CoroutineDispatchers
 import com.github.jvsena42.mandacaru.data.AppUpdateRepository
@@ -14,6 +18,7 @@ import com.github.jvsena42.mandacaru.data.GeoIpDatabaseRepository
 import com.github.jvsena42.mandacaru.data.PreferenceKeys
 import com.github.jvsena42.mandacaru.data.PreferencesDataSource
 import com.github.jvsena42.mandacaru.data.WalletDescriptorRepository
+import com.github.jvsena42.mandacaru.data.update.UpdateDownloadRegistry
 import com.github.jvsena42.mandacaru.domain.floresta.WalletBirthday
 import com.github.jvsena42.mandacaru.domain.geoip.isPeerFlagsEnabled
 import com.github.jvsena42.mandacaru.domain.logs.LogRedactor
@@ -30,25 +35,27 @@ import com.github.jvsena42.mandacaru.domain.settings.getCustomElectrumPort
 import com.github.jvsena42.mandacaru.domain.settings.getSelectedNetwork
 import com.github.jvsena42.mandacaru.domain.settings.isAdvancedFeaturesEnabled
 import com.github.jvsena42.mandacaru.domain.settings.parseElectrumPort
+import com.github.jvsena42.mandacaru.domain.update.UpdateState
+import com.github.jvsena42.mandacaru.domain.update.UpdateStateResolver
 import com.github.jvsena42.mandacaru.domain.wallet.DescriptorUtils
 import com.github.jvsena42.mandacaru.presentation.utils.EventFlow
 import com.github.jvsena42.mandacaru.presentation.utils.EventFlowImpl
 import com.github.jvsena42.mandacaru.presentation.utils.PeerAddressValidator
 import com.github.jvsena42.mandacaru.presentation.utils.removeSpaces
+import java.io.File
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
-import com.florestad.Network as FlorestaNetwork
 
-
+@Suppress("LargeClass", "LongParameterList")
 class SettingsViewModel(
     private val florestaRpc: FlorestaRpc,
     private val preferencesDataSource: PreferencesDataSource,
@@ -56,12 +63,21 @@ class SettingsViewModel(
     private val geoIpDatabaseRepository: GeoIpDatabaseRepository,
     private val descriptorScanner: DescriptorQrScanner,
     private val walletDescriptorRepository: WalletDescriptorRepository,
+    private val updateRegistry: UpdateDownloadRegistry,
     @field:SuppressLint("StaticFieldLeak") private val context: Context,
     private val dispatchers: CoroutineDispatchers = CoroutineDispatchers(),
 ) : ViewModel(), EventFlow<SettingsEvents> by EventFlowImpl() {
 
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState = _uiState.asStateFlow()
+
+    private val updateResolver = UpdateStateResolver(context, updateRegistry)
+
+    private sealed class ExistingDownload {
+        data class Completed(val id: Long, val uri: Uri) : ExistingDownload()
+        data class Active(val id: Long) : ExistingDownload()
+        data class Stale(val id: Long) : ExistingDownload()
+    }
 
     private var nodeAddressValidationJob: Job? = null
     private var descriptorScanErrorJob: Job? = null
@@ -98,10 +114,10 @@ class SettingsViewModel(
     }
 
     /**
-     * Polls the node for rescan state so the Rescan button reflects the real
-     * background scan (driven by `rescan_in_progress` from `getblockchaininfo`)
-     * instead of a fixed timer. Also surfaces a completion message and catches
-     * rescans started elsewhere (e.g. the auto-rescan after a descriptor load).
+     * Polls the node for rescan state so the Rescan button reflects the real background scan
+     * (driven by `rescan_in_progress` from `getblockchaininfo`) instead of a fixed timer. Also
+     * surfaces a completion message and catches rescans started elsewhere (e.g. the auto-rescan
+     * after a descriptor load).
      */
     private fun observeRescanState() {
         rescanPollJob?.cancel()
@@ -127,11 +143,34 @@ class SettingsViewModel(
         }
     }
 
+    private fun uriExists(uri: Uri): Boolean {
+        return when (uri.scheme) {
+            "file" -> File(uri.path ?: "").exists()
+            else -> false
+        }
+    }
+
     private fun observeUpdateStatus() {
         viewModelScope.launch { appUpdateRepository.refresh(force = true) }
+
         viewModelScope.launch {
-            appUpdateRepository.updateStatus.collect { status ->
-                _uiState.update { it.copy(updateStatus = status) }
+            combine(appUpdateRepository.updateStatus, updateRegistry.changes) { status, _ ->
+                status
+            }.collect { status ->
+                val activeId = updateRegistry.getActiveDownloadId()
+                Log.d("UpdateVM", "status=$status activeId=$activeId")
+                val resolved = updateResolver.resolve(status = status, downloadId = activeId)
+                _uiState.update { it.copy(updateStatus = status, updateUiState = resolved) }
+                Log.d("UpdateVM", "resolved=$resolved")
+            }
+        }
+
+        viewModelScope.launch {
+            while (true) {
+                if (_uiState.value.updateUiState is UpdateState.Downloading) {
+                    updateRegistry.refresh()
+                }
+                delay(DOWNLOAD_PROGRESS_REFRESH_INTERVAL_MS)
             }
         }
     }
@@ -139,14 +178,10 @@ class SettingsViewModel(
     @Suppress("CyclomaticComplexMethod", "LongMethod")
     fun onAction(action: SettingsAction) {
         when (action) {
-            is SettingsAction.OnDescriptorChanged -> {
-                _uiState.update {
-                    it.copy(descriptorText = DescriptorUtils.sanitize(action.descriptor))
-                }
+            is SettingsAction.OnDescriptorChanged -> _uiState.update {
+                it.copy(descriptorText = DescriptorUtils.sanitize(action.descriptor))
             }
-
             is SettingsAction.OnClickUpdateDescriptor -> updateDescriptor()
-
             SettingsAction.OnClickScanDescriptor -> openDescriptorScanner()
             SettingsAction.OnDismissDescriptorScanner -> closeDescriptorScanner()
             is SettingsAction.OnDescriptorQrFrameScanned -> handleDescriptorFrame(action.raw)
@@ -154,15 +189,12 @@ class SettingsViewModel(
             SettingsAction.OnDismissScannedDescriptor -> _uiState.update {
                 it.copy(pendingScannedDescriptor = null)
             }
-
             is SettingsAction.OnClickShareDescriptor -> _uiState.update {
                 it.copy(descriptorToShare = action.descriptor)
             }
-
             SettingsAction.OnDismissDescriptorShareSheet -> _uiState.update {
                 it.copy(descriptorToShare = null)
             }
-
             SettingsAction.OnClickRescan -> rescan()
             SettingsAction.ClearSnackBarMessage -> _uiState.update { it.copy(snackBarMessage = "") }
             SettingsAction.OnClickConnectNode -> connectNode()
@@ -176,58 +208,44 @@ class SettingsViewModel(
                 }
                 debouncedValidateNodeAddress()
             }
-
             is SettingsAction.OnNetworkSelected -> handleNetworkSelected(action)
             SettingsAction.ToggleDescriptorsExpanded -> _uiState.update {
-                it.copy(
-                    isDescriptorsExpanded = !it.isDescriptorsExpanded
-                )
+                it.copy(isDescriptorsExpanded = !it.isDescriptorsExpanded)
             }
-
             SettingsAction.ExpandDescriptors -> _uiState.update {
                 it.copy(isDescriptorsExpanded = true)
             }
-
             SettingsAction.ToggleNetworkExpanded -> _uiState.update {
                 it.copy(isNetworkExpanded = !it.isNetworkExpanded)
             }
-
             SettingsAction.ToggleNodeExpanded -> _uiState.update {
                 it.copy(isNodeExpanded = !it.isNodeExpanded)
             }
-
             SettingsAction.ToggleAboutExpanded -> toggleAboutExpanded()
-
             SettingsAction.OnClickGetUpdate -> getUpdate()
-
+            is SettingsAction.OnInstallUpdate -> {
+                viewModelScope.sendEvent(SettingsEvents.OpenInstallPrompt(action.uri))
+            }
             SettingsAction.OnClickCheckForUpdates -> checkForUpdates()
-
             SettingsAction.ToggleDonateExpanded -> _uiState.update {
                 it.copy(isDonateExpanded = !it.isDonateExpanded)
             }
-
             SettingsAction.OnClickExportLogs -> exportLogs()
-
             SettingsAction.ToggleBirthdayExpanded -> _uiState.update {
                 it.copy(isBirthdayExpanded = !it.isBirthdayExpanded)
             }
-
             SettingsAction.OnClickChangeBirthdayYear -> _uiState.update {
                 it.copy(isBirthdayPickerOpen = true)
             }
-
             SettingsAction.OnDismissBirthdayPicker -> _uiState.update {
                 it.copy(isBirthdayPickerOpen = false)
             }
-
             is SettingsAction.OnBirthdayYearSelected -> _uiState.update {
                 it.copy(isBirthdayPickerOpen = false, pendingBirthdayYear = action.year)
             }
-
             SettingsAction.OnCancelBirthdayRestart -> _uiState.update {
                 it.copy(pendingBirthdayYear = null)
             }
-
             SettingsAction.OnConfirmBirthdayRestart -> applyBirthdayYearAndRestart()
             SettingsAction.ToggleDataUsageExpanded -> _uiState.update {
                 it.copy(isDataUsageExpanded = !it.isDataUsageExpanded)
@@ -239,18 +257,15 @@ class SettingsViewModel(
             SettingsAction.ToggleDeveloperToolsExpanded -> _uiState.update {
                 it.copy(isDeveloperToolsExpanded = !it.isDeveloperToolsExpanded)
             }
-
             SettingsAction.OnClickViewLogs -> viewModelScope.sendEvent(
                 SettingsEvents.OpenDeveloperLogs
             )
-
             is SettingsAction.OnElectrumPortChanged -> _uiState.update {
                 it.copy(
                     electrumPortText = action.port.filter(Char::isDigit).take(MAX_PORT_DIGITS),
                     electrumPortError = null,
                 )
             }
-
             SettingsAction.OnClickApplyElectrumPort -> applyElectrumPortAndRestart()
         }
     }
@@ -262,12 +277,8 @@ class SettingsViewModel(
     private fun handlePeerFlagsToggled(action: SettingsAction.OnTogglePeerFlags) {
         viewModelScope.launch(dispatchers.io) {
             // Persist first: both branches below read the preference back.
-            preferencesDataSource.setBoolean(
-                PreferenceKeys.GEOIP_FLAGS_ENABLED,
-                action.enabled
-            )
+            preferencesDataSource.setBoolean(PreferenceKeys.GEOIP_FLAGS_ENABLED, action.enabled)
             _uiState.update { it.copy(isPeerFlagsEnabled = action.enabled) }
-
             if (action.enabled) {
                 // Fetch now rather than leaving the user flagless until the next launch.
                 geoIpDatabaseRepository.refresh()
@@ -294,10 +305,7 @@ class SettingsViewModel(
 
     private fun handleMobileDataToggled(action: SettingsAction.OnToggleMobileData) {
         viewModelScope.launch(dispatchers.io) {
-            preferencesDataSource.setBoolean(
-                PreferenceKeys.USE_ALSO_MOBILE_DATA,
-                action.enabled
-            )
+            preferencesDataSource.setBoolean(PreferenceKeys.USE_ALSO_MOBILE_DATA, action.enabled)
             _uiState.update { it.copy(useAlsoMobileData = action.enabled, isLoading = true) }
             delay(2.seconds)
             viewModelScope.sendEvent(SettingsEvents.OnNetworkPolicyChanged)
@@ -312,22 +320,81 @@ class SettingsViewModel(
         }
     }
 
-    private fun getUpdate() {
-        val status = _uiState.value.updateStatus
-        viewModelScope.sendEvent(SettingsEvents.OpenReleasePage(status.releasePageUrl))
+    private fun findExistingDownload(dm: DownloadManager, url: String): ExistingDownload? {
+        dm.query(DownloadManager.Query()).use { cursor ->
+            val uriIndex = cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI)
+            val downloadUriIndex = cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_URI)
+            val idIndex = cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_ID)
+            val statusIndex = cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
+            while (cursor.moveToNext()) {
+                if (cursor.getString(downloadUriIndex) != url) continue
+                val id = cursor.getLong(idIndex)
+                val status = cursor.getInt(statusIndex)
+                return resolveExistingDownload(id = id, status = status, uriString = cursor.getString(uriIndex))
+            }
+        }
+        return null
+    }
+
+    private fun resolveExistingDownload(id: Long, status: Int, uriString: String?): ExistingDownload {
+        return when (status) {
+            DownloadManager.STATUS_PENDING, DownloadManager.STATUS_RUNNING -> ExistingDownload.Active(id)
+            DownloadManager.STATUS_SUCCESSFUL -> {
+                val uri = uriString?.let(Uri::parse)
+                if (uri != null && uriExists(uri)) ExistingDownload.Completed(id, uri)
+                else ExistingDownload.Stale(id)
+            }
+            else -> ExistingDownload.Stale(id)
+        }
     }
 
     private fun checkForUpdates() {
         viewModelScope.launch { appUpdateRepository.refresh(force = true) }
     }
 
+    private fun getUpdate() {
+        val status = _uiState.value.updateStatus
+        val url = status.apkDownloadUrl ?: return
+        val version = status.latestVersion
+
+        viewModelScope.launch {
+            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            when (val existing = findExistingDownload(dm, url)) {
+                is ExistingDownload.Completed -> {
+                    updateRegistry.markCompleted(existing.id, existing.uri)
+                    return@launch
+                }
+                is ExistingDownload.Active -> {
+                    updateRegistry.markDownloading(version, existing.id)
+                    return@launch
+                }
+                is ExistingDownload.Stale -> {
+                    Log.d("UpdateVM", "Removing stale DownloadManager entry id=${existing.id}")
+                    dm.remove(existing.id)
+                    updateRegistry.clearActiveDownload()
+                    updateRegistry.clearCompletedVersion(version)
+                }
+                null -> Unit
+            }
+
+            val request = DownloadManager.Request(Uri.parse(url))
+                .setTitle("Mandacaru update $version")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+                .setAllowedOverMetered(true)
+                .setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS,
+                    "Mandacaru-$version.apk"
+                )
+            val id = dm.enqueue(request)
+            Log.d("UpdateVM", "ENQUEUED DOWNLOAD id=$id")
+            updateRegistry.markDownloading(version, id)
+        }
+    }
+
     private fun applyBirthdayYearAndRestart() {
         val year = _uiState.value.pendingBirthdayYear ?: return
         viewModelScope.launch(dispatchers.io) {
-            preferencesDataSource.setString(
-                PreferenceKeys.WALLET_BIRTHDAY_YEAR,
-                year.toString()
-            )
+            preferencesDataSource.setString(PreferenceKeys.WALLET_BIRTHDAY_YEAR, year.toString())
             // The birthday is where Floresta starts rescans from, but it does not
             // rescan already loaded descriptors when it changes. Without this
             // flag an earlier birthday would not bring the older history in.
@@ -346,7 +413,7 @@ class SettingsViewModel(
 
     fun handleNetworkSelected(action: SettingsAction.OnNetworkSelected) {
         viewModelScope.launch(dispatchers.io) {
-            //TODO MOVE TO A REPOSITORY
+            // TODO MOVE TO A REPOSITORY
             preferencesDataSource.setString(PreferenceKeys.CURRENT_NETWORK, action.network)
             preferencesDataSource.setString(
                 PreferenceKeys.CURRENT_RPC_PORT,
@@ -420,14 +487,8 @@ class SettingsViewModel(
             val result = PeerAddressValidator.validate(address)
             _uiState.update {
                 when (result) {
-                    PeerAddressValidator.Result.Valid -> it.copy(
-                        isNodeAddressValid = true,
-                        nodeAddressError = null,
-                    )
-                    PeerAddressValidator.Result.Empty -> it.copy(
-                        isNodeAddressValid = false,
-                        nodeAddressError = null,
-                    )
+                    PeerAddressValidator.Result.Valid -> it.copy(isNodeAddressValid = true, nodeAddressError = null)
+                    PeerAddressValidator.Result.Empty -> it.copy(isNodeAddressValid = false, nodeAddressError = null)
                     PeerAddressValidator.Result.InvalidIpv4 -> it.copy(
                         isNodeAddressValid = false,
                         nodeAddressError = R.string.node_address_error_invalid_ipv4,
@@ -456,24 +517,25 @@ class SettingsViewModel(
         _uiState.update { it.copy(isLoading = true) }
         viewModelScope.launch(dispatchers.io) {
             val onetryResult = florestaRpc.addNode(address, AddNodeCommand.ONETRY).firstOrNull()
-
-            onetryResult?.onSuccess { data ->
-                Log.d(TAG, "connectNode: onetry ok: $data")
-                _uiState.update {
-                    it.copy(
-                        nodeAddress = "",
-                        nodeAddressError = null,
-                        isNodeAddressValid = false,
-                        snackBarMessage = "Attempting connection to $address…"
-                    )
+            onetryResult
+                ?.onSuccess { data ->
+                    Log.d(TAG, "connectNode: onetry ok: $data")
+                    _uiState.update {
+                        it.copy(
+                            nodeAddress = "",
+                            nodeAddressError = null,
+                            isNodeAddressValid = false,
+                            snackBarMessage = "Attempting connection to $address…"
+                        )
+                    }
+                    florestaRpc.addNode(address, AddNodeCommand.ADD).firstOrNull()?.onFailure {
+                        Log.w(TAG, "connectNode: add (persist) failed: ${it.message}")
+                    }
                 }
-                florestaRpc.addNode(address, AddNodeCommand.ADD).firstOrNull()
-                    ?.onFailure { Log.w(TAG, "connectNode: add (persist) failed: ${it.message}") }
-            }?.onFailure { error ->
-                Log.d(TAG, "connectNode: onetry failed: ${error.message}")
-                _uiState.update { it.copy(snackBarMessage = error.message.toString()) }
-            }
-
+                ?.onFailure { error ->
+                    Log.d(TAG, "connectNode: onetry failed: ${error.message}")
+                    _uiState.update { it.copy(snackBarMessage = error.message.toString()) }
+                }
             delay(2.seconds)
             _uiState.update { it.copy(isLoading = false) }
         }
@@ -492,26 +554,26 @@ class SettingsViewModel(
                 _uiState.update { it.copy(snackBarMessage = rejection) }
                 return@launch
             }
-
             _uiState.update { it.copy(isLoading = true) }
             val descriptor = withContext(dispatchers.default) {
                 DescriptorUtils.wrapDescriptorIfNeeded(input)
             }
-            florestaRpc.loadDescriptor(descriptor)
-                .collect { result ->
-                    result.onSuccess { _ ->
+            florestaRpc.loadDescriptor(descriptor).collect { result ->
+                result
+                    .onSuccess {
+                        preferencesDataSource.setBoolean(PreferenceKeys.WALLET_NEEDS_RESCAN, true)
                         onSuccess()
                         _uiState.update { it.copy(snackBarMessage = "Descriptor loaded successfully") }
                         walletDescriptorRepository.refresh()
                         Log.d(TAG, "loadDescriptorString: success")
-                    }.onFailure { error ->
+                    }
+                    .onFailure { error ->
                         Log.d(TAG, "loadDescriptorString: failed")
                         _uiState.update { it.copy(snackBarMessage = error.message.toString()) }
                     }
-
-                    delay(2.seconds)
-                    _uiState.update { it.copy(isLoading = false) }
-                }
+                delay(2.seconds)
+                _uiState.update { it.copy(isLoading = false) }
+            }
         }
     }
 
@@ -594,18 +656,20 @@ class SettingsViewModel(
         if (_uiState.value.descriptors.isEmpty() || _uiState.value.isRescanning) return
         viewModelScope.launch(dispatchers.io) {
             florestaRpc.rescan().collect { result ->
-                result.onSuccess { data ->
-                    // Optimistically reflect the running state; observeRescanState
-                    // takes over from here (progress + completion message).
-                    wasRescanning = true
-                    _uiState.update {
-                        it.copy(isRescanning = true, snackBarMessage = "Rescan started")
+                result
+                    .onSuccess { data ->
+                        // Optimistically reflect the running state; observeRescanState
+                        // takes over from here (progress + completion message).
+                        wasRescanning = true
+                        _uiState.update {
+                            it.copy(isRescanning = true, snackBarMessage = "Rescan started")
+                        }
+                        Log.d(TAG, "rescan: Success: $data")
                     }
-                    Log.d(TAG, "rescan: Success: $data")
-                }.onFailure { error ->
-                    Log.d(TAG, "rescan: Fail: ${error.message}")
-                    _uiState.update { it.copy(snackBarMessage = error.message.toString()) }
-                }
+                    .onFailure { error ->
+                        Log.d(TAG, "rescan: Fail: ${error.message}")
+                        _uiState.update { it.copy(snackBarMessage = error.message.toString()) }
+                    }
             }
         }
     }
@@ -645,6 +709,7 @@ class SettingsViewModel(
         private const val RESCAN_POLL_INTERVAL_MS = 3000L
         private const val SCAN_ERROR_COOLDOWN_MS = 10000L
         private const val MAX_PORT_DIGITS = 5
+        private const val DOWNLOAD_PROGRESS_REFRESH_INTERVAL_MS = 1000L
     }
 }
 
