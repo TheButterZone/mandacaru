@@ -23,6 +23,7 @@ import com.github.jvsena42.mandacaru.data.tor.Socks5TorProxyProbe
 import com.github.jvsena42.mandacaru.data.tor.TorProxyProbe
 import com.github.jvsena42.mandacaru.data.update.AppUpdateRepositoryImpl
 import com.github.jvsena42.mandacaru.data.wallet.WalletDescriptorRepositoryImpl
+import com.github.jvsena42.mandacaru.data.update.UpdateDownloadRegistry
 import com.github.jvsena42.mandacaru.domain.floresta.FlorestaDaemon
 import com.github.jvsena42.mandacaru.domain.geoip.PeerCountryLookup
 import com.github.jvsena42.mandacaru.domain.floresta.UtreexoBridgeAutoConnect
@@ -98,6 +99,7 @@ val presentationModule = module {
             geoIpDatabaseRepository = get(),
             descriptorScanner = get(),
             walletDescriptorRepository = get(),
+            updateRegistry = get(),
             context = androidContext(),
         )
     }
@@ -150,6 +152,9 @@ val dataModule = module {
             networkPolicy = get(),
             cacheDir = androidContext().cacheDir,
         )
+    }
+    single {
+        UpdateDownloadRegistry(androidContext())
     }
     single<PreferencesDataSource> {
         PreferencesDataSourceImpl(
